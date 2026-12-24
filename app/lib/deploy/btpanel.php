@@ -3,11 +3,12 @@
 namespace app\lib\deploy;
 
 use app\lib\DeployInterface;
-use app\lib\CertHelper;
 use Exception;
 
 class btpanel implements DeployInterface
 {
+    private const DEPLOY_TIMEOUT = 45;
+
     private $logger;
     private $url;
     private $key;
@@ -36,155 +37,104 @@ class btpanel implements DeployInterface
 
     public function deploy($fullchain, $privatekey, $config, &$info)
     {
-        if ($config['type'] == '1') {
-            $this->deployPanel($fullchain, $privatekey);
-            $this->log("面板证书部署成功");
-            return;
+        $type = (string)$config['type'];
+        $sites = $type === '1' ? [''] : array_values(array_unique(array_filter(
+            array_map('trim', explode("\n", $config['sites'] ?? '')), 'strlen'
+        )));
+        if (!$sites) throw new Exception('要部署的网站不存在');
+
+        // 仅在同一面板、证书和目标列表上续跑。私钥和面板密钥不进入任务进度。
+        $batch = hash('sha256', serialize([$this->url, $type, $sites, $fullchain]));
+        $previous = $info['bt_retry'] ?? [];
+        $todo = $sites;
+        if (($previous['batch'] ?? null) === $batch && !empty($previous['pending'])) {
+            $todo = array_values(array_intersect($previous['pending'], $sites)) ?: $sites;
         }
 
-        $sites = explode("\n", $config['sites']);
-        $success = 0;
-        $errmsg = null;
-        foreach ($sites as $site) {
-            $siteName = trim($site);
-            if (empty($siteName)) continue;
-            if ($config['type'] == '4') {
-                try {
-                    $this->deployProxy($siteName, $fullchain, $privatekey);
-                    $this->log("反向代理站点 {$siteName} 证书部署成功");
-                    $success++;
-                } catch (Exception $e) {
-                    $errmsg = $e->getMessage();
-                    $this->log("反向代理站点 {$siteName} 证书部署失败：" . $errmsg);
+        $label = match ($type) {
+            '1' => '面板', '2' => '邮局域名', '3' => 'Docker域名', '4' => '反向代理站点',
+            default => '网站',
+        };
+        $failed = [];
+        $lock = $this->lockPanel();
+        $start = time();
+        try {
+            foreach ($todo as $index => $site) {
+                // 给 Web 进程留下保存进度的时间，避免超长批次被 FPM 直接终止。
+                if (PHP_SAPI !== 'cli' && time() - $start >= 210) {
+                    $this->log('已达到本轮处理时限，剩余站点留待重试');
+                    break;
                 }
-            } elseif ($config['type'] == '3') {
+                $target = trim("$label $site");
+                unset($todo[$index]);
                 try {
-                    $this->deployDocker($siteName, $fullchain, $privatekey);
-                    $this->log("Docker域名 {$siteName} 证书部署成功");
-                    $success++;
+                    $accepted = $this->submit($type, $site, $fullchain, $privatekey);
                 } catch (Exception $e) {
-                    $errmsg = $e->getMessage();
-                    $this->log("Docker域名 {$siteName} 证书部署失败：" . $errmsg);
+                    // 请求超时后宝塔可能仍在改写共享的 Nginx 备份。暂停整个面板，
+                    // 下轮先处理未尝试的站点，避免同一超时站点一直阻塞后面的域名。
+                    $failed[] = $site;
+                    rewind($lock);
+                    fwrite($lock, (string)(time() + self::DEPLOY_TIMEOUT));
+                    fflush($lock);
+                    $this->log("{$target} 证书部署失败：" . $e->getMessage());
+                    break;
                 }
-            } elseif ($config['type'] == '2') {
-                try {
-                    $this->deployMailSys($siteName, $fullchain, $privatekey);
-                    $this->log("邮局域名 {$siteName} 证书部署成功");
-                    $success++;
-                } catch (Exception $e) {
-                    $errmsg = $e->getMessage();
-                    $this->log("邮局域名 {$siteName} 证书部署失败：" . $errmsg);
+                if (!$accepted) {
+                    $failed[] = $site;
+                    $this->log("{$target} 证书部署失败：宝塔拒绝了请求，请检查面板日志");
+                    continue;
                 }
-            } else {
-                try {
-                    $this->deploySite($siteName, $fullchain, $privatekey);
-                    $this->log("网站 {$siteName} 证书部署成功");
-                    $success++;
-                } catch (Exception $e) {
-                    $errmsg = $e->getMessage();
-                    $this->log("网站 {$siteName} 证书部署失败：" . $errmsg);
-                }
+                $this->log("{$target} 证书部署成功");
             }
+        } finally {
+            fclose($lock);
         }
-        if ($success == 0) {
-            throw new Exception($errmsg ? $errmsg : '要部署的网站不存在');
+
+        $pending = array_merge($todo, $failed);
+        if ($pending) {
+            $info['bt_retry'] = ['batch' => $batch, 'pending' => $pending];
+            $this->log('尚未确认：' . ($type === '1' ? '面板' : implode('、', $pending)));
+            throw new Exception(sprintf('宝塔部署未完成，已确认 %d/%d 个目标，详情见部署日志',
+                count($sites) - count($pending), count($sites)));
         }
+        // CertDeployService 只持久化非空数组，显式清除上一轮的断点。
+        $info['bt_retry'] = null;
     }
 
-    private function deployPanel($fullchain, $privatekey)
+    private function lockPanel()
     {
-        $path = '/config?action=SavePanelSSL';
-        $data = [
-            'privateKey' => $privatekey,
-            'certPem' => $fullchain,
-        ];
-        $response = $this->request($path, $data);
-        $result = json_decode($response, true);
-        if (isset($result['status']) && $result['status']) {
-            return true;
-        } elseif (isset($result['msg'])) {
-            throw new Exception($result['msg']);
-        } else {
-            throw new Exception($response ? $response : '返回数据解析失败');
+        $host = strtolower((string)parse_url($this->url, PHP_URL_HOST));
+        $file = app()->getRuntimePath() . 'bt-deploy-' . hash('sha256', $host) . '.lock';
+        $lock = fopen($file, 'c+');
+        if (!$lock) throw new Exception('无法创建宝塔部署锁');
+        if (!flock($lock, LOCK_EX | LOCK_NB) || (int)stream_get_contents($lock) > time()) {
+            fclose($lock);
+            throw new Exception('宝塔面板正在部署或等待上次请求结束，请稍后重试');
         }
+        return $lock;
     }
 
-    private function deploySite($siteName, $fullchain, $privatekey)
+    private function submit($type, $site, $fullchain, $privatekey): bool
     {
-        $path = '/site?action=SetSSL';
-        $data = [
-            'type' => '0',
-            'siteName' => $siteName,
-            'key' => $privatekey,
-            'csr' => $fullchain,
-        ];
-        $response = $this->request($path, $data);
-        $result = json_decode($response, true);
-        if (isset($result['status']) && $result['status']) {
-            return true;
-        } elseif (isset($result['msg'])) {
-            throw new Exception($result['msg']);
-        } else {
-            throw new Exception($response ? $response : '返回数据解析失败');
+        $cert = ['key' => $privatekey, 'csr' => $fullchain];
+        [$path, $data] = match ($type) {
+            '1' => ['/config?action=SavePanelSSL', ['privateKey' => $privatekey, 'certPem' => $fullchain]],
+            '2' => ['/plugin?action=a&name=mail_sys&s=set_mail_certificate_multiple',
+                ['domain' => $site, 'act' => 'add'] + $cert],
+            '3' => ['/mod/docker/com/set_ssl', ['site_name' => $site] + $cert],
+            '4' => ['/mod/proxy/com/set_ssl', ['site_name' => $site] + $cert],
+            default => ['/site?action=SetSSL', ['type' => '0', 'siteName' => $site] + $cert],
+        };
+        try {
+            $response = $this->request($path, $data, self::DEPLOY_TIMEOUT);
+        } catch (Exception $e) {
+            // 不把含鉴权信息的原始请求、响应或异常写入日志。
+            throw new Exception(str_contains(strtolower($e->getMessage()), 'timed out')
+                ? '宝塔请求超时，下发结果未知' : '宝塔请求异常，下发结果未知');
         }
-    }
-
-    private function deployMailSys($domain, $fullchain, $privatekey)
-    {
-        $path = '/plugin?action=a&name=mail_sys&s=set_mail_certificate_multiple';
-        $data = [
-            'domain' => $domain,
-            'key' => $privatekey,
-            'csr' => $fullchain,
-            'act' => 'add',
-        ];
-        $response = $this->request($path, $data);
         $result = json_decode($response, true);
-        if (isset($result['status']) && $result['status']) {
-            return true;
-        } elseif (isset($result['msg'])) {
-            throw new Exception($result['msg']);
-        } else {
-            throw new Exception($response ? $response : '返回数据解析失败');
-        }
-    }
-
-    private function deployDocker($domain, $fullchain, $privatekey)
-    {
-        $path = '/mod/docker/com/set_ssl';
-        $data = [
-            'site_name' => $domain,
-            'key' => $privatekey,
-            'csr' => $fullchain,
-        ];
-        $response = $this->request($path, $data);
-        $result = json_decode($response, true);
-        if (isset($result['status']) && $result['status']) {
-            return true;
-        } elseif (isset($result['msg'])) {
-            throw new Exception($result['msg']);
-        } else {
-            throw new Exception($response ? $response : '返回数据解析失败');
-        }
-    }
-
-    private function deployProxy($domain, $fullchain, $privatekey)
-    {
-        $path = '/mod/proxy/com/set_ssl';
-        $data = [
-            'site_name' => $domain,
-            'key' => $privatekey,
-            'csr' => $fullchain,
-        ];
-        $response = $this->request($path, $data);
-        $result = json_decode($response, true);
-        if (isset($result['status']) && $result['status']) {
-            return true;
-        } elseif (isset($result['msg'])) {
-            throw new Exception($result['msg']);
-        } else {
-            throw new Exception($response ? $response : '返回数据解析失败');
-        }
+        if (!isset($result['status'])) throw new Exception('宝塔响应异常，下发结果未知');
+        return in_array($result['status'], [true, 1, '1'], true);
     }
 
     public function setLogger($func)
@@ -199,27 +149,17 @@ class btpanel implements DeployInterface
         }
     }
 
-    private function request($path, $params, $file = false)
+    private function request($path, $params, $timeout = 10)
     {
-        $url = $this->url . $path;
-
-        $now_time = (string) time();
-        $headers = [];
-        if ($file) {
-            $post_data = [
-                ['name' => 'request_token', 'contents' => md5($now_time . md5($this->key))],
-                ['name' => 'request_time', 'contents' => $now_time],
-            ];
-            $post_data = array_merge($post_data, $params);
-            $headers['Content-Type'] = 'multipart/form-data';
-        } else {
-            $post_data = [
-                'request_token' => md5($now_time . md5($this->key)),
-                'request_time' => $now_time
-            ];
-            $post_data = array_merge($post_data, $params);
+        $now = (string)time();
+        $post = [
+            'request_token' => md5($now . md5($this->key)),
+            'request_time' => $now,
+        ] + $params;
+        $response = http_request($this->url . $path, $post, null, null, [], $this->proxy, null, $timeout);
+        if ($response['code'] < 200 || $response['code'] >= 300) {
+            throw new Exception('宝塔 HTTP 状态码 ' . (int)$response['code']);
         }
-        $response = http_request($url, $post_data, null, null, $headers, $this->proxy);
         return $response['body'];
     }
 }

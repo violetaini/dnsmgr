@@ -86,11 +86,7 @@ class CertDeployService
     //重置任务
     public function reset()
     {
-        Db::name('cert_deploy')->where('id', $this->task['id'])->data(['status' => 0, 'retry' => 0, 'retrytime' => null, 'issend' => 0, 'islock' => 0])->update();
-        //$file_name = app()->getRuntimePath().'log/'.$this->task['processid'].'.log';
-        //if (file_exists($file_name)) unlink($file_name);
-        $this->task['status'] = 0;
-        $this->task['retry'] = 0;
+        $this->lockTaskData(true);
     }
 
     private function saveResult($status, $error = null, $retrytime = null)
@@ -115,19 +111,35 @@ class CertDeployService
         }
     }
 
-    private function lockTaskData()
+    // 重置和执行共用行锁，防止手动操作解除正在运行的任务锁。
+    private function lockTaskData($reset = false)
     {
         Db::startTrans();
         try {
-            $isLock = Db::name('cert_deploy')->where('id', $this->task['id'])->lock(true)->value('islock');
-            if ($isLock == 1 && time() - strtotime($this->task['locktime']) < 3600) {
+            $row = Db::name('cert_deploy')->where('id', $this->task['id'])->lock(true)->find();
+            if (!$row) throw new Exception('该自动部署任务不存在', 102);
+            if ($row['islock'] == 1 && time() - strtotime($row['locktime']) < 3600) {
                 throw new Exception('部署任务处理中，请稍后再试');
             }
-            $update = ['islock' => 1, 'locktime' => date('Y-m-d H:i:s')];
-            if (empty($this->task['processid'])) $this->task['processid'] = $update['processid'] = getSid();
-            Db::name('cert_deploy')->where('id', $this->task['id'])->update($update);
+            foreach (['aid', 'oid', 'config', 'status', 'retry', 'info'] as $field) {
+                if ($row[$field] != $this->task[$field]) {
+                    throw new Exception('部署任务已更新，请刷新后再试');
+                }
+            }
+            if ($reset) {
+                $update = ['status' => 0, 'retry' => 0, 'retrytime' => null, 'issend' => 0, 'islock' => 0];
+                if (isset($this->info['bt_retry'])) {
+                    unset($this->info['bt_retry']);
+                    $update['info'] = json_encode($this->info);
+                }
+            } else {
+                $update = ['islock' => 1, 'locktime' => date('Y-m-d H:i:s')];
+                if (empty($row['processid'])) $update['processid'] = getSid();
+            }
+            Db::name('cert_deploy')->where('id', $row['id'])->update($update);
             Db::commit();
-        } catch (Exception $e) {
+            $this->task = array_merge($row, $update);
+        } catch (\Throwable $e) {
             Db::rollback();
             throw $e;
         }
